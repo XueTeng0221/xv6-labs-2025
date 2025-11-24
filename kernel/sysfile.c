@@ -308,10 +308,10 @@ sys_open(void)
   int fd, omode;
   struct file *f;
   struct inode *ip;
-  int n;
+  int depth = 0; // 递归深度计数器，防止循环链接
 
   argint(1, &omode);
-  if((n = argstr(0, path, MAXPATH)) < 0)
+  if(argstr(0, path, MAXPATH) < 0)
     return -1;
 
   begin_op();
@@ -323,11 +323,44 @@ sys_open(void)
       return -1;
     }
   } else {
-    if((ip = namei(path)) == 0){
-      end_op();
-      return -1;
+    // 处理符号链接解引用
+    char current_path[MAXPATH];
+    strncpy(current_path, path, MAXPATH);
+
+    while(1) {
+      if((ip = namei(current_path)) == 0){
+        end_op();
+        return -1;
+      }
+
+      ilock(ip);
+
+      // 如果是符号链接且没有设置 O_NOFOLLOW
+      if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+        if(++depth > 10) { // 防止循环链接，最大递归深度为10
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+
+        // 读取符号链接内容（目标路径）
+        char target_path[MAXPATH];
+        memset(target_path, 0, MAXPATH);
+        readi(ip, 0, (uint64)target_path, 0, MAXPATH);
+        iunlockput(ip);
+
+        // 如果目标路径是绝对路径，直接使用；否则相对于当前目录
+        if(target_path[0] == '/') {
+          strncpy(current_path, target_path, MAXPATH);
+        } else {
+          strncpy(current_path, path, MAXPATH);
+        }
+      } else {
+        // 不是符号链接或者设置了 O_NOFOLLOW，退出循环
+        break;
+      }
     }
-    ilock(ip);
+
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -501,5 +534,39 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], linkpath[MAXPATH];
+  struct inode *ip;
+
+  // 从用户空间获取参数
+  if(argstr(0, target, MAXPATH) < 0 ||
+      argstr(1, linkpath, MAXPATH) < 0) {
+    return -1;
+  }
+
+  begin_op();
+
+  // 创建符号链接文件
+  ip = create(linkpath, T_SYMLINK, 0, 0);
+  if(ip == 0) {
+    end_op();
+    return -1;
+  }
+
+  // 将目标路径写入符号链接文件的内容
+  if(writei(ip, 0, (uint64)target, 0, strlen(target)) != strlen(target)) {
+    // 写入失败，清理
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }
