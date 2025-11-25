@@ -141,10 +141,13 @@ usertrap(void)
         }
       }
     } else {
-      // 不是 VMA 区域的缺页，或者非法访问 -> 杀死进程
-      printf("usertrap(): unexpected scause %lx pid=%d\n", r_scause(), p->pid);
-      printf("            sepc=%lx stval=%lx\n", r_sepc(), r_stval());
-      setkilled(p);
+      // 3. 不是 VMA 区域，尝试处理普通的懒分配（sbrk lazy allocation）
+      if(vmfault(p->pagetable, va, r_scause() == 13) == 0) {
+        // vmfault 返回 0 表示失败（非法访问或 OOM）
+        printf("usertrap(): unexpected scause %lx pid=%d\n", r_scause(), p->pid);
+        printf("            sepc=%lx stval=%lx\n", r_sepc(), r_stval());
+        setkilled(p);
+      }
     }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);

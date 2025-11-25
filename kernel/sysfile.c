@@ -539,13 +539,21 @@ sys_mmap(void)
 
   // 3. 确定虚拟地址并增加进程大小
   length = PGROUNDUP(length);
-  addr = p->sz;
+  addr = PGROUNDUP(p->sz);
+
+  // 检查是否与现有 VMA 冲突
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      uint64 existing_end = p->vmas[i].addr + p->vmas[i].length;
+      if(addr < existing_end){
+        addr = existing_end; // 移到这个 VMA 之后
+      }
+    }
+  }
 
   // 防止溢出 (MAXVA)
-  if(p->sz + length > MAXVA)
+  if(addr + length > MAXVA)
     return -1;
-
-  p->sz += length;
 
   // 4. 填充 VMA 结构体
   v->valid = 1;
@@ -646,6 +654,7 @@ sys_munmap(void)
     v->length -= length;
   } else {
     // 不支持中间截断
+    return -1;
   }
 
 
