@@ -2,7 +2,11 @@
 #include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "fcntl.h"
+#include "fs.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "file.h"
 #include "proc.h"
 #include "defs.h"
 
@@ -68,9 +72,60 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if(r_scause() == 13 || r_scause() == 15) {
+    // 页错误：load (13) 或 store (15)
+    uint64 va = r_stval();  // 获取错误地址
+
+    struct proc *p = myproc();
+    struct vma *v = 0;
+    int is_vma_fault = 0;
+
+    // 1. 检查 fault 地址是否在某个 VMA 范围内
+    // 且 VA 不能超过 MAXVA，也不能触碰 Guard Page (通常 stack 下方)
+    if(va < MAXVA && va >= 0) {
+      for(int i = 0; i < NVMA; i++){
+        if(p->vmas[i].valid && va >= p->vmas[i].addr && va < (p->vmas[i].addr + p->vmas[i].length)){
+          v = &p->vmas[i];
+          is_vma_fault = 1;
+          break;
+        }
+      }
+    }
+
+    if(is_vma_fault){
+      // 2. 分配物理页
+      char *mem = kalloc();
+      if(mem == 0){
+        p->killed = 1;
+      } else {
+        memset(mem, 0, PGSIZE);
+
+        // 3. 从文件读取内容
+        // 计算文件偏移
+        uint64 va_start = PGROUNDDOWN(va);
+        int offset = v->offset + (va_start - v->addr);
+
+        ilock(v->file->ip);
+        readi(v->file->ip, 0, (uint64)mem, offset, PGSIZE);
+        iunlock(v->file->ip);
+
+        // 4. 设置权限
+        int perm = PTE_U;
+        if(v->prot & PROT_READ) perm |= PTE_R;
+        if(v->prot & PROT_WRITE) perm |= PTE_W;
+
+        // 5. 映射到页表
+        if(mappages(p->pagetable, va_start, PGSIZE, (uint64)mem, perm) != 0){
+          kfree(mem);
+          p->killed = 1;
+        }
+      }
+    } else {
+      // 不是 VMA 区域的缺页，或者非法访问 -> 杀死进程
+      printf("usertrap(): unexpected scause %lx pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=%lx stval=%lx\n", r_sepc(), r_stval());
+      setkilled(p);
+    }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());

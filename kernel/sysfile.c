@@ -10,6 +10,7 @@
 #include "param.h"
 #include "stat.h"
 #include "spinlock.h"
+#include "memlayout.h"
 #include "proc.h"
 #include "fs.h"
 #include "sleeplock.h"
@@ -501,5 +502,151 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, offset;
+  int length, prot, flags, fd;
+
+  // 获取参数
+  argaddr(0, &addr);
+  argint(1, &length);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argaddr(5, &offset);
+
+  struct proc *p = myproc();
+  struct file *f = p->ofile[fd];
+  struct vma *v = 0;
+
+  // 1. 权限检查
+  // 如果映射为共享且可写，但文件是以只读方式打开的，则报错
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return -1;
+
+  // 2. 寻找空闲的 VMA 槽位
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vmas[i].valid){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0) return -1; // 没有空闲槽位
+
+  // 3. 确定虚拟地址并增加进程大小
+  length = PGROUNDUP(length);
+  addr = p->sz;
+
+  // 防止溢出 (MAXVA)
+  if(p->sz + length > MAXVA)
+    return -1;
+
+  p->sz += length;
+
+  // 4. 填充 VMA 结构体
+  v->valid = 1;
+  v->addr = addr;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->file = f;
+  v->offset = offset;
+
+  // 5. 增加文件引用计数
+  filedup(f);
+
+  return addr;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, length;
+
+  argaddr(0, &addr);
+  argaddr(1, &length);
+
+  struct proc *p = myproc();
+
+  // 页对齐
+  addr = PGROUNDDOWN(addr);
+  length = PGROUNDUP(length);
+
+  // 查找 VMA
+  struct vma *v = 0;
+
+  // 1. 查找包含该地址的 VMA
+  int i;
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && addr >= p->vmas[i].addr && addr < (p->vmas[i].addr + p->vmas[i].length)){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0) return -1;
+
+  // 2. 如果是 MAP_SHARED，将脏页写回文件
+  if(v->flags & MAP_SHARED && (v->prot & PROT_WRITE)){
+    struct file *f = v->file;
+
+    // 遍历 VMA 范围内的每一页
+    for(uint64 va = v->addr; va < v->addr + v->length; va += PGSIZE){
+      // 查找该虚拟地址对应的页表项
+      pte_t *pte = walk(p->pagetable, va, 0);
+
+      // 如果页表项存在、有效 (PTE_V) 且被修改过 (PTE_D)
+      if(pte && (*pte & PTE_V) && (*pte & PTE_D)){
+        uint64 pa = PTE2PA(*pte); // 获取物理地址
+
+        // 计算在文件中的偏移量
+        // 文件偏移 = VMA起始偏移 + (当前页虚拟地址 - VMA起始虚拟地址)
+        uint64 offset = v->offset + (va - v->addr);
+
+        begin_op();
+        ilock(f->ip);
+
+        // mmap 回写不应扩充文件大小，只能更新现有内容。
+        int n = PGSIZE;
+        if(offset > f->ip->size) {
+          n = 0; // 偏移量完全超出文件大小（不应发生，但也需处理）
+        } else if(offset + n > f->ip->size) {
+          n = f->ip->size - offset; // 只写入文件范围内的数据
+        }
+
+        if(n > 0) {
+          writei(f->ip, 0, pa, offset, n);
+        }
+
+        iunlock(f->ip);
+        end_op();
+      }
+    }
+  }
+
+  // 3. 解除页表映射
+  // uvmunmap 会释放物理页
+  uvmunmap(p->pagetable, addr, PGROUNDUP(length)/PGSIZE, 1);
+
+  // 4. 更新 VMA 元数据
+  // 如果完全 unmap，释放 VMA 结构
+  if(addr == v->addr && length == v->length){
+    fileclose(v->file);
+    v->valid = 0;
+  } else if (addr == v->addr) {
+    // Unmap 头部
+    v->addr += length;
+    v->length -= length;
+    v->offset += length;
+  } else if (addr + length == v->addr + v->length) {
+    // Unmap 尾部
+    v->length -= length;
+  } else {
+  }
+
+
   return 0;
 }

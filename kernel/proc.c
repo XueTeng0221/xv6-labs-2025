@@ -2,7 +2,11 @@
 #include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "fcntl.h"
+#include "fs.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "file.h"
 #include "proc.h"
 #include "defs.h"
 
@@ -271,6 +275,15 @@ kfork(void)
     release(&np->lock);
     return -1;
   }
+
+  // Copy VMA regions
+  for(int i = 0; i < NVMA; i++) {
+    if(p->vmas[i].valid) {
+      np->vmas[i] = p->vmas[i];
+      np->vmas[i].file = filedup(p->vmas[i].file); // add reference count
+    }
+  }
+
   np->sz = p->sz;
 
   // copy saved user registers.
@@ -327,6 +340,57 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  for(int i = 0; i < NVMA; i++) {
+    if(p->vmas[i].valid) {
+      struct vma *v = &p->vmas[i];
+
+      if(v->flags & MAP_SHARED && (v->prot & PROT_WRITE)) {
+        struct file *f = v->file;
+
+        // 遍历 VMA 范围内的每一页
+        for(uint64 va = v->addr; va < v->addr + v->length; va += PGSIZE){
+          // 查找该虚拟地址对应的页表项
+          pte_t *pte = walk(p->pagetable, va, 0);
+
+          // 如果页表项存在、有效 (PTE_V) 且被修改过 (PTE_D)
+          if(pte && (*pte & PTE_V) && (*pte & PTE_D)){
+            uint64 pa = PTE2PA(*pte); // 获取物理地址
+
+            // 计算在文件中的偏移量
+            // 文件偏移 = VMA起始偏移 + (当前页虚拟地址 - VMA起始虚拟地址)
+            uint64 offset = v->offset + (va - v->addr);
+
+            begin_op();
+            ilock(f->ip);
+
+            // mmap 回写不应扩充文件大小，只能更新现有内容。
+            int n = PGSIZE;
+            if(offset > f->ip->size) {
+              n = 0; // 偏移量完全超出文件大小（不应发生，但也需处理）
+            } else if(offset + n > f->ip->size) {
+              n = f->ip->size - offset; // 只写入文件范围内的数据
+            }
+
+            if(n > 0) {
+              writei(f->ip, 0, pa, offset, n);
+            }
+
+            iunlock(f->ip);
+            end_op();
+          }
+        }
+      }
+
+      // 取消所有映射
+      uvmunmap(p->pagetable, p->vmas[i].addr,
+               p->vmas[i].length / PGSIZE, 1);
+      // 关闭文件
+      if(p->vmas[i].file)
+        fileclose(p->vmas[i].file);
+      p->vmas[i].valid = 0;
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
