@@ -94,30 +94,50 @@ usertrap(void)
 
     if(is_vma_fault){
       // 2. 分配物理页
-      char *mem = kalloc();
-      if(mem == 0){
-        p->killed = 1;
+      uint64 va_start = PGROUNDDOWN(va);
+      pte_t *pte = walk(p->pagetable, va_start, 0);
+
+      // **关键修改**：检查页面是否已经存在
+      if(pte && (*pte & PTE_V)){
+        // 页面已经存在，这是一个权限错误
+        // 例如：写入只读页面（PROT_READ，但尝试写入）
+        if(r_scause() == 15 && !(v->prot & PROT_WRITE)){
+          // Store Page Fault 到只读页面 -> 杀死进程
+          printf("usertrap(): write to read-only mmap region, pid=%d\n", p->pid);
+          setkilled(p);
+        } else {
+          // 其他权限问题
+          printf("usertrap(): permission fault in mmap region, pid=%d\n", p->pid);
+          setkilled(p);
+        }
       } else {
-        memset(mem, 0, PGSIZE);
-
-        // 3. 从文件读取内容
-        // 计算文件偏移
-        uint64 va_start = PGROUNDDOWN(va);
-        int offset = v->offset + (va_start - v->addr);
-
-        ilock(v->file->ip);
-        readi(v->file->ip, 0, (uint64)mem, offset, PGSIZE);
-        iunlock(v->file->ip);
-
-        // 4. 设置权限
-        int perm = PTE_U;
-        if(v->prot & PROT_READ) perm |= PTE_R;
-        if(v->prot & PROT_WRITE) perm |= PTE_W;
-
-        // 5. 映射到页表
-        if(mappages(p->pagetable, va_start, PGSIZE, (uint64)mem, perm) != 0){
-          kfree(mem);
+        // 页面不存在，执行惰性加载
+        char *mem = kalloc();
+        if(mem == 0){
           p->killed = 1;
+        } else {
+          memset(mem, 0, PGSIZE);
+
+          // 从文件读取内容
+          int offset = v->offset + (va_start - v->addr);
+
+          begin_op();
+          ilock(v->file->ip);
+          readi(v->file->ip, 0, (uint64)mem, offset, PGSIZE);
+          iunlock(v->file->ip);
+          end_op();
+
+          // 设置权限
+          int perm = PTE_U;
+          if(v->prot & PROT_READ) perm |= PTE_R;
+          if(v->prot & PROT_WRITE) perm |= PTE_W;
+          // 注意：不设置 PTE_X（可执行权限）
+
+          // 映射到页表
+          if(mappages(p->pagetable, va_start, PGSIZE, (uint64)mem, perm) != 0){
+            kfree(mem);
+            p->killed = 1;
+          }
         }
       }
     } else {
